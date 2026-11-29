@@ -208,6 +208,14 @@
   outline: none;
 }
 
+.sparks-private__body img[data-spark-image]:not([src]) {
+  aspect-ratio: 4 / 3;
+}
+
+.sparks-private__body img[data-spark-image]:not([src]):not([width]) {
+  width: 100%;
+}
+
 .sparks-relock {
   min-height: 44px;
   padding: 0.3rem 0.5rem;

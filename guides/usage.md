@@ -70,7 +70,7 @@ slug: a-new-thought
 
 ## 灵光（私密加密）
 
-原文放在 `local/sparks/`，脚本将加密版本生成到 `docs/sparks/posts/private-随机编号.md`。整个 `/local/` 已被 Git 忽略，原文和密码请自行备份，不要放进 `docs/` 或强行加入 Git。
+原文放在 `local/sparks/`，脚本将加密版本生成到 `docs/sparks/posts/private-随机编号.md`。整个 `/local/` 已被 Git 忽略，原文、原图和密码请自行备份，不要放进 `docs/` 或强行加入 Git。
 
 ### 首次配置
 
@@ -107,9 +107,17 @@ public_title: 一些随想
 
 保持 `id` 不变，本地文件可以改名。`public_title`、日期、随机编号网址和加密状态会公开；私密标题可写进正文。也支持 `draft: true`。
 
-目前只支持文字和 Markdown 排版，不支持图片、嵌入媒体或脚本。
-
 加密文章不使用上述摘要规则：列表只显示公开标题、日期、锁图标和“内容已加密”，也不参与全文搜索。原文中的 `<!-- more -->` 不会公开标签前的内容，也不会截断正文；打开文章并解锁后显示全文。解锁后，列表仍不展示正文摘要。目前不支持单独设置公开摘要。
+
+### 图片
+
+例如，原文是 `local/sparks/一些随想.md`，可以将截图放在 `local/sparks/images/first-star.png`，然后在正文中用相对路径引用。
+
+```markdown
+![收到第一个 Star 的截图](images/first-star.png){ width="75%" }
+```
+
+可以放多张图，支持 PNG、JPEG、GIF、WebP 和 AVIF。宽度和居中写法与普通笔记相同。用下方的私密原文预览可以直接查看图片。
 
 ### 生成加密版本
 
@@ -120,6 +128,8 @@ uv run python -m scripts.sparks prepare
 ```
 
 脚本读取本地密码生成密文，内容未变时保留已有版本。只需维护原文，不要手工修改生成文件；普通 Git 提交不会自动执行 `prepare`。
+
+文章引用了图片时，脚本会在 `docs/sparks/assets/private/` 下生成对应的图片密文。提交时把文章和图片的生成文件一起提交，包括已移除图片的删除记录。
 
 修改密码后，也要重新运行 `prepare`，并将全部生成文件一起发布，因此需要保留所有原文。已保存的旧密文仍可用旧密码解密。
 
@@ -155,6 +165,7 @@ uv run python -m scripts.sparks preview
 
 ```powershell
 uv run mkdocs build --strict
+git status --short
 git diff
 ```
 
@@ -163,6 +174,8 @@ git diff
 ## 线上阅读与安全说明
 
 输入密码解锁后，同一标签页中刷新或打开其他加密文章会自动解锁。网站仅临时保存派生密钥，不保存原始密码；点击“锁定”会清除密钥并隐藏正文。关闭标签页通常会结束会话，但浏览器恢复或复制标签页时可能保留，离开前可主动锁定。
+
+解锁后，滚动到图片附近时，浏览器会自动下载并解密图片。
 
 线上解锁需要 HTTPS（GitHub Pages 已支持），本机预览地址也可使用。浏览器禁用会话存储时，需要逐页解锁。
 

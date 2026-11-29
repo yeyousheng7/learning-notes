@@ -6,27 +6,34 @@ import argparse
 import base64
 from datetime import date
 import hashlib
+import hmac
 from html.parser import HTMLParser
 import os
 from pathlib import Path
 import re
 import secrets
 import sys
+from tempfile import TemporaryDirectory
 import tomllib
 import uuid
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from markdown import Markdown
+from markdown.treeprocessors import Treeprocessor
 import yaml
+
+from scripts.spark_images import (
+    ID_PATTERN, IMAGE_DIR, changed_image, image_identifier, local_image, published_images,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
 POSTS = Path("docs/sparks/posts")
 ITERATIONS = 600_000
 PREVIEW_ENV = "SPARKS_LOCAL_PREVIEW"
-_ID = re.compile(r"[0-9a-f]{32}")
 _FRONTMATTER = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|$)", re.DOTALL)
+_IMAGE_ATTRIBUTES = {"alt", "title", "width", "height", "class", "id"}
 
 
 def read_text(path: Path) -> str:
@@ -77,7 +84,7 @@ def sources(root: Path = ROOT) -> list[tuple[Path, dict, str]]:
     for path in sorted((root / "local/sparks").rglob("*.md")):
         meta, body = parse_document(path)
         identifier = str(meta.get("id", ""))
-        if not _ID.fullmatch(identifier) or identifier in seen:
+        if not ID_PATTERN.fullmatch(identifier) or identifier in seen:
             raise ValueError(f"{path}: id 必须是唯一的 32 位随机编号，请用 new 命令创建文章。")
         seen.add(identifier)
         if meta.get("encrypted") is not True:
@@ -114,7 +121,7 @@ def validate_published(path: Path) -> dict:
     try:
         identifier = payload["id"]
         valid = (
-            _ID.fullmatch(identifier)
+            ID_PATTERN.fullmatch(identifier)
             and path.name == f"private-{identifier}.md"
             and meta["slug"] == f"private-{identifier}"
             and meta["encrypted"] is True
@@ -134,14 +141,42 @@ def validate_published(path: Path) -> dict:
     return meta
 
 
-class _TextOnly(HTMLParser):
+class _MarkdownImages(Treeprocessor):
+    def __init__(self, image_reference):
+        super().__init__()
+        self.image_reference = image_reference
+        self.image_ids = set()
+
+    def run(self, root):
+        for image in root.iter("img"):
+            if self.image_reference is None:
+                raise ValueError("请使用 Markdown 语法引用本地图片。")
+            image_id, mime = self.image_reference(image.get("src", ""))
+            self.image_ids.add(image_id)
+            attributes = {key: value for key, value in image.attrib.items() if key in _IMAGE_ATTRIBUTES}
+            image.attrib.clear()
+            image.attrib.update(attributes, **{"data-spark-image": image_id, "data-spark-type": mime})
+
+
+class _PrivateHTML(HTMLParser):
+    def __init__(self, image_ids):
+        super().__init__()
+        self.image_ids = image_ids
+
     def handle_starttag(self, tag, attrs):
-        if tag in {"img", "svg", "script", "style", "iframe", "object", "embed", "audio", "video", "link"}:
-            raise ValueError("私密文章目前仅支持文字和 Markdown 排版，请移除图片、嵌入内容或脚本。")
+        if tag == "img":
+            attributes = dict(attrs)
+            if (
+                attributes.get("data-spark-image") not in self.image_ids
+                or set(attributes) - _IMAGE_ATTRIBUTES - {"data-spark-image", "data-spark-type"}
+            ):
+                raise ValueError("请使用 Markdown 语法引用本地图片。")
+        if tag in {"picture", "source", "svg", "script", "style", "iframe", "object", "embed", "audio", "video", "link"}:
+            raise ValueError("私密文章不支持嵌入媒体或脚本。")
 
 
-def render_body(body: str, config: dict) -> bytes:
-    extensions, settings = [], {}
+def render_body(body: str, config: dict, image_reference=None) -> bytes:
+    extensions, settings = [], dict(config.get("mdx_configs") or {})
     for extension in config["markdown_extensions"]:
         if isinstance(extension, str):
             extensions.append(extension)
@@ -149,8 +184,11 @@ def render_body(body: str, config: dict) -> bytes:
             for name, options in extension.items():
                 extensions.append(name)
                 settings[name] = options or {}
-    html = Markdown(extensions=extensions, extension_configs=settings).convert(body)
-    _TextOnly().feed(html)
+    markdown = Markdown(extensions=extensions, extension_configs=settings)
+    images = _MarkdownImages(image_reference)
+    markdown.treeprocessors.register(images, "private_spark_images", 4)
+    html = markdown.convert(body)
+    _PrivateHTML(images.image_ids).feed(html)
     return html.encode("utf-8")
 
 
@@ -191,21 +229,46 @@ def prepare(root: Path = ROOT, *, prune: bool = False) -> None:
         raise ValueError("local/sparks.toml 中的 salt 无效，请保留 init 生成的值。")
     key = derive_key(password, salt)
     config = yaml.safe_load(read_text(root / "mkdocs.yml"))
+    with TemporaryDirectory(prefix="sparks-prepare-", dir=root / "local") as staging:
+        _synchronize(root, config, key, salt, Path(staging), prune=prune)
+
+
+def _synchronize(root: Path, config: dict, key: bytes, salt: str, staging: Path, *, prune: bool) -> None:
     output = root / POSTS
     output.mkdir(parents=True, exist_ok=True)
+    cipher = AESGCM(key)
+    name_key = hmac.digest(key, b"private-spark-image-names:v1", "sha256")
+    image_dir = root / "docs" / IMAGE_DIR
+    existing_images = published_images(image_dir, check_header=False)
+    expected_images, pending_images = set(), {}
     expected, pending = set(), []
-    # Validate and encrypt everything before writing any publication files.
+
     for source, meta, body in sources(root):
         identifier = meta["id"]
         target = output / f"private-{identifier}.md"
         expected.add(target)
-        plain = render_body(body, config)
+
+        def add_image(reference):
+            relative, image, mime = local_image(root, source, reference)
+            image_id = image_identifier(name_key, identifier, relative)
+            destination = image_dir / identifier / f"{image_id}.bin"
+            if destination not in expected_images:
+                previous = destination.read_bytes() if destination in existing_images else None
+                encrypted = changed_image(cipher, identifier, image_id, image.read_bytes(), previous)
+                if encrypted is not None:
+                    staged = staging / f"{identifier}-{image_id}.bin"
+                    staged.write_bytes(encrypted)
+                    pending_images[destination] = staged
+                expected_images.add(destination)
+            return image_id, mime
+
+        plain = render_body(body, config, add_image)
         payload = None
         if target.exists():
             old = validate_published(target)["private_spark"]
             if old["salt"] == salt:
                 try:
-                    if AESGCM(key).decrypt(decode(old["nonce"]), decode(old["ciphertext"]), aad(identifier)) == plain:
+                    if cipher.decrypt(decode(old["nonce"]), decode(old["ciphertext"]), aad(identifier)) == plain:
                         payload = old
                 except InvalidTag:
                     pass  # Password changed: re-encrypt using the new key.
@@ -214,7 +277,7 @@ def prepare(root: Path = ROOT, *, prune: bool = False) -> None:
             payload = {
                 "version": 1, "id": identifier, "iterations": ITERATIONS, "salt": salt,
                 "nonce": encode(nonce),
-                "ciphertext": encode(AESGCM(key).encrypt(nonce, plain, aad(identifier))),
+                "ciphertext": encode(cipher.encrypt(nonce, plain, aad(identifier))),
             }
         text = document(public_meta(meta, payload), public_stub())
         if not target.exists() or read_text(target) != text:
@@ -224,16 +287,27 @@ def prepare(root: Path = ROOT, *, prune: bool = False) -> None:
         validate_published(target)
         if target not in expected:
             stale.append(target)
-    if stale and not prune:
-        names = ", ".join(path.name for path in stale)
+    orphaned = {output / f"private-{image.parent.name}.md" for image in existing_images} - expected
+    if (stale or orphaned) and not prune:
+        names = ", ".join(sorted(path.name for path in set(stale) | orphaned))
         raise ValueError(f"以下发布文件没有对应本地原文：{names}。请先确认原文是否齐全；确认删除后运行 prepare --prune。")
+
+    # Publish new targets before their references, then remove unused ciphertext.
+    for target, staged in pending_images.items():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        staged.replace(target)
     for target, text in pending:
-        temporary = target.with_suffix(".md.tmp")
+        temporary = staging / target.name
         temporary.write_text(text, encoding="utf-8")
         temporary.replace(target)
     for target in stale:
         target.unlink()
+    obsolete_images = existing_images - expected_images
+    for target in obsolete_images:
+        target.unlink()
     print(f"已同步 {len(expected)} 篇加密灵光，更新 {len(pending)} 篇，清理 {len(stale)} 篇。请检查 git diff 后提交。")
+    if expected_images or obsolete_images:
+        print(f"加密图片 {len(expected_images)} 张，更新 {len(pending_images)} 张，清理 {len(obsolete_images)} 张。")
 
 
 def main() -> None:
